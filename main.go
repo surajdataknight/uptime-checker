@@ -51,7 +51,7 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	client := newClient(*timeout)
 	defer client.CloseIdleConnections()
 	if *dashboard {
-		return runDashboard(ctx, client, targets, *workers, *interval, *file, stdout, stderr)
+		return runDashboard(ctx, client, targets, *workers, *interval, *file, dashboardAddr, stdout, stderr)
 	}
 	start := time.Now()
 	results := checkBatch(ctx, client, targets, *workers)

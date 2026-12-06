@@ -31,7 +31,7 @@ http://127.0.0.1:8080/ready
 http://127.0.0.1:8080/health
 ```
 
-Explicit ports must be between 1 and 65535. Leave credentials and fragments out of the URLs. Blank lines, surrounding whitespace, and full-line comments starting with `#` are ignored. Duplicate URLs receive separate checks. Requests start only after the list passes validation. Invalid entries produce a diagnostic with the filename and line number.
+Explicit ports must be between 1 and 65535. Leave credentials and fragments out of the URLs. Blank lines, surrounding whitespace, and full-line comments starting with `#` are ignored, as is a UTF-8 byte-order mark at the start of the file, such as the one PowerShell 5.1 writes with `Set-Content -Encoding UTF8`. Duplicate URLs receive separate checks. Requests start only after the list passes validation. Invalid entries produce a diagnostic with the filename and line number.
 
 | Flag | Default | Behavior |
 | --- | --- | --- |
@@ -75,9 +75,11 @@ To stop monitoring, press Ctrl+C in the **checker** window. You can close the br
 
 ### Batch timing and history
 
-The first batch starts immediately. The dashboard shows when a batch is in progress and when the most recent batch completed. It displays each batch's results together after all checks finish and the checker attempts to save history. The browser polls for updates every two seconds.
+The first batch starts immediately. The dashboard shows when a batch is in progress and when the most recent batch completed. It displays each batch's results together after all checks finish and the checker attempts to save history. The browser polls for updates every two seconds. A failure therefore appears only after the slowest check in its batch finishes, which is at least one `-timeout` when any entry times out. Lower `-timeout` to shorten that wait. See [Benchmark](#benchmark) for measurements.
 
 The checker retains up to 60 completed checks per URL list entry in `<input-file>.history.json` beside the input file. It matches saved history by URL and, for duplicates, by occurrence. Restart the checker after editing the list. If a history write fails, the dashboard shows the error and the checker retries the save after the next completed batch.
+
+If the history file is empty, is not valid JSON, or has an unsupported version or layout, the checker renames it to `<input-file>.damaged-<number>.history.json` in the same folder and starts without saved history. It prints a warning with both paths, and the dashboard shows the new path. Later saves never overwrite the renamed file. If the rename fails, the dashboard exits with code 2 and leaves the file in place.
 
 When the checker resumes with saved history, those samples appear immediately in **Recent checks** and **Check success rate**. Endpoint status stays **PENDING** until the first batch of the new run finishes. **Endpoints up** and **Average response** also wait for that batch. An interrupted batch contributes no history samples.
 
@@ -114,6 +116,8 @@ Each check sends an HTTP GET, uses the original URL's response, and keeps TLS ve
 go test ./...
 go vet ./...
 go test -run '^$' -bench '^BenchmarkCheckBatch$' -benchtime=1x -count=3
+go test -run '^$' -bench '^BenchmarkDashboardStatus$' -count=3
+go test -run '^$' -bench '^BenchmarkFailureVisibility$' -benchtime=1x -count=3
 ```
 
 The tests and benchmark use loopback servers and run offline. On Windows the race detector needs cgo and a C compiler. MSYS2's UCRT64 GCC works: put its bin directory on the path and enable cgo first.
@@ -135,16 +139,26 @@ Each measurement times one call to `checkBatch` with 20 entries pointing to the 
 
 Measured with Go 1.27.3 on Windows/amd64, Intel Core i5-12400F. One worker waits through twenty header delays. Five workers can overlap those waits in four groups.
 
+`BenchmarkDashboardStatus` times one `GET /api/status` for a snapshot in which every entry holds 60 checks. **Unchanged** sends the `ETag` from the previous response and receives 304 Not Modified with no body. **New snapshot** encodes, tags, and sends the full body, which happens once for each snapshot the monitor publishes. Times are the mean of three runs.
+
+| Entries | Unchanged | New snapshot | Body size |
+| ---: | ---: | ---: | ---: |
+| 10 | 2.3 µs | 0.24 ms | 61,675 bytes |
+| 100 | 3.0 µs | 2.9 ms | 615,837 bytes |
+| 1,000 | 2.6 µs | 23.5 ms | 6,211,858 bytes |
+
+`BenchmarkFailureVisibility` runs one dashboard batch of 20 entries with 5 workers and the default 5s timeout. The first entry returns 503 immediately. Then come the entries that time out, fast 204 responses, and a final 503. Each value is the time from receiving the first 503 to publishing the batch.
+
+| Timeouts in the batch | Run 1 | Run 2 | Run 3 |
+| ---: | ---: | ---: | ---: |
+| 0 | 3.2 ms | 1.7 ms | 2.1 ms |
+| 1 | 5,001 ms | 5,001 ms | 5,002 ms |
+| 6 | 10,002 ms | 10,001 ms | 10,000 ms |
+
+With more timeouts than workers, the remaining timeouts wait for a free worker and add another timeout. The browser then shows the batch at its next poll. In a headless Chrome run with a 2s timeout, batches appeared 0.3 to 1.4 s after publication (mean 0.8 s over 7 batches).
+
 ## Implementation
 
 - The worker pool in `batch.go` limits concurrency, drains the results channel until all workers exit, and restores input order using each result's index.
 - `signal.NotifyContext` in `main.go` passes interruption through to the producer, workers, and HTTP requests. The cancellation test in `cli_test.go` checks the partial report and exit code after interrupting an active request.
-- The monitor in `dashboard.go` publishes immutable snapshots through an atomic pointer. The browser reads them from `GET /api/status`. `history.go` writes history to a temporary file and renames it into place after a successful write and sync.
-
-## Known gaps
-
-- [ ] **Measure how long failures take to appear.** An endpoint can return a 503 immediately while the dashboard still shows its previous UP result. Publication in `dashboard.go` waits for the remaining checks and the history save attempt, then the browser picks up the result on its next poll in `web/dashboard.js`. Use a mix of fast successes, immediate failures, and timeouts to measure the delay from receiving a 503 to displaying it. Use that measurement to decide whether to publish individual results sooner.
-- [ ] **Resume monitoring when saved history is damaged.** Malformed JSON or an unsupported history version causes dashboard startup to exit before the first probe. Add a recovery path in `loadHistory` (`history.go`) that preserves the original file, shows a warning, and allows fresh checks to run. Test that a later save leaves the original file available for recovery.
-- [ ] **Benchmark dashboard polling at realistic list sizes.** The existing benchmark in `batch_test.go` measures worker concurrency against one fixed-delay endpoint. Each poll of `/api/status` also encodes and transfers the full retained history, even between batches. At 1,000 entries with 60 samples each, that is 60,000 observations per poll per browser. Measure response size and encoding cost for an unchanged snapshot before choosing an optimization.
-- [ ] **Accept UTF-8 URL lists with a byte-order mark.** A valid URL on the first line of such a file currently fails validation. Handle the leading mark in `readTargets` (`input.go`) before parsing line one and add a regression test in `cli_test.go` using a BOM-prefixed URL list.
-- [ ] **Test the dashboard startup and shutdown path.** Existing tests exercise the monitor and handler directly. Add a test in `dashboard_test.go` through `runDashboard` that starts the listener, fetches status, cancels the run, and verifies that the listener closes and the function returns exit code 130. Cover the startup error when the port is already in use.
+- The monitor in `dashboard.go` publishes immutable snapshots through an atomic pointer. The browser reads them from `GET /api/status`. The handler encodes each snapshot once and tags it with an `ETag`. The browser sends the tag back, so polls between batches receive 304 Not Modified without a body. `history.go` writes history to a temporary file and renames it into place after a successful write and sync.

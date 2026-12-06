@@ -184,26 +184,31 @@ function connection(online) {
     node.className = state;
     node.lastElementChild.textContent = online ? "Connected" : "Disconnected";
   }
-  const notice = online ? (snapshot.saveError ? "History could not be saved: " + snapshot.saveError : "") :
+  const problems = [];
+  if (online && snapshot.historyBackup) {
+    problems.push("Saved history could not be read. It was moved to " + snapshot.historyBackup + " and monitoring started without it.");
+  }
+  if (online && snapshot.saveError) problems.push("History could not be saved: " + snapshot.saveError);
+  const notice = online ? problems.join(" ") :
     (snapshot ? "Connection lost. Showing the last received checks. Reconnecting…" : "Cannot reach the monitor. Reconnecting…");
   byId("notice").hidden = !notice;
   if (byId("notice").textContent !== notice) byId("notice").textContent = notice;
 }
 
-let previousJSON;
+let etag;
 async function refresh() {
   try {
-    const response = await fetch("/api/status", { cache: "no-store", signal: AbortSignal.timeout(5000) });
-    if (!response.ok) throw new Error("Monitor unavailable");
-    const json = await response.text();
-    if (json !== previousJSON) {
-      snapshot = JSON.parse(json);
+    const headers = etag ? { "If-None-Match": etag } : {};
+    const response = await fetch("/api/status", { cache: "no-store", headers, signal: AbortSignal.timeout(5000) });
+    if (response.status !== 304) {
+      if (!response.ok) throw new Error("Monitor unavailable");
+      snapshot = await response.json();
       renderSummary();
       renderBatchStatus();
       renderEndpoints();
       renderChanges();
       if (byId("detail").open) renderHistory();
-      previousJSON = json;
+      etag = response.headers.get("ETag") || undefined;
     }
     connection(true);
   } catch {

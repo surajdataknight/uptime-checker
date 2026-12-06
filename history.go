@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -29,19 +30,29 @@ type historyFile struct {
 	Endpoints []endpointHistory `json:"endpoints"`
 }
 
-func loadHistory(path string, targets []string) ([]endpointHistory, error) {
+// historyRecovery describes a saved history file that could not be used
+type historyRecovery struct {
+	cause  error
+	backup string // where the unusable file was moved
+}
+
+// loadHistory matches saved checks to targets. an unusable file is moved
+// aside, so it never blocks monitoring and later saves never overwrite it
+func loadHistory(path string, targets []string) ([]endpointHistory, *historyRecovery, error) {
 	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return nil, nil, err
 	}
 	byURL := make(map[string][]endpointHistory)
+	var recovered *historyRecovery
 	if err == nil {
-		var saved historyFile
-		if err := json.Unmarshal(data, &saved); err != nil {
-			return nil, fmt.Errorf("read history %s: %w", path, err)
-		}
-		if saved.Version != 1 || saved.Endpoints == nil {
-			return nil, fmt.Errorf("unrecognized history format in %s", path)
+		saved, err := parseHistory(data)
+		if err != nil {
+			backup, moveErr := moveAside(path)
+			if moveErr != nil {
+				return nil, nil, fmt.Errorf("history %s could not be used (%v) or moved aside: %w", path, err, moveErr)
+			}
+			recovered = &historyRecovery{cause: err, backup: backup}
 		}
 		for _, endpoint := range saved.Endpoints {
 			byURL[endpoint.URL] = append(byURL[endpoint.URL], endpoint)
@@ -57,7 +68,38 @@ func loadHistory(path string, targets []string) ([]endpointHistory, error) {
 			byURL[url] = matches[1:]
 		}
 	}
-	return entries, nil
+	return entries, recovered, nil
+}
+
+func parseHistory(data []byte) (historyFile, error) {
+	var saved historyFile
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return historyFile{}, err
+	}
+	if saved.Version != 1 {
+		return historyFile{}, fmt.Errorf("unsupported history version %d", saved.Version)
+	}
+	if saved.Endpoints == nil {
+		return historyFile{}, errors.New("history has no endpoints list")
+	}
+	return saved, nil
+}
+
+// moveAside renames path to a new unique name beside it. the name keeps the
+// .history.json suffix so ignore rules for history files still match it
+func moveAside(path string) (string, error) {
+	stem := strings.TrimSuffix(filepath.Base(path), ".history.json")
+	f, err := os.CreateTemp(filepath.Dir(path), stem+".damaged-*.history.json")
+	if err != nil {
+		return "", err
+	}
+	backup := filepath.Clean(f.Name())
+	f.Close()
+	if err := os.Rename(path, backup); err != nil {
+		os.Remove(backup)
+		return "", err
+	}
+	return backup, nil
 }
 
 func recordBatch(previous []endpointHistory, results []result) []endpointHistory {

@@ -86,6 +86,25 @@ func TestReadTargets(t *testing.T) {
 	}
 }
 
+func TestCLIByteOrderMark(t *testing.T) {
+	const bom = "\xef\xbb\xbf"
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+	for _, contents := range []string{bom + server.URL + "\r\n", bom + "# list\r\n" + server.URL + "\r\n"} {
+		var out, diag bytes.Buffer
+		if code := runCLI(context.Background(), []string{"-file", targetFile(t, contents)}, &out, &diag); code != 0 ||
+			!strings.Contains(out.String(), "Total: 1 | Up: 1 |") || diag.Len() != 0 {
+			t.Errorf("%q: code=%d stdout=%q stderr=%q", contents, code, &out, &diag)
+		}
+	}
+	// the mark is only skipped at the start of the file
+	path := targetFile(t, server.URL+"\n"+bom+server.URL)
+	var out, diag bytes.Buffer
+	if code := runCLI(context.Background(), []string{"-file", path}, &out, &diag); code != 2 || !strings.Contains(diag.String(), path+":2:") {
+		t.Fatalf("mark on line 2: code=%d stderr=%q", code, &diag)
+	}
+}
+
 func TestCLIValidation(t *testing.T) {
 	var hits atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))

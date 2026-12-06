@@ -20,7 +20,12 @@ func readTargets(path string) ([]string, error) {
 	line := 0
 	for scanner.Scan() {
 		line++
-		target := strings.TrimSpace(scanner.Text())
+		text := scanner.Text()
+		if line == 1 {
+			// powershell 5.1 Set-Content -Encoding UTF8 starts the file with a byte-order mark
+			text = strings.TrimPrefix(text, "\uFEFF")
+		}
+		target := strings.TrimSpace(text)
 		if target == "" || strings.HasPrefix(target, "#") {
 			continue
 		}
