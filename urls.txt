@@ -1,0 +1,2 @@
+# Sample target. Add the health endpoints you want to check, one per line.
+https://example.com/

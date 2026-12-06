@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#124d40">
+  <title>Endpoint overview · Uptime Checker</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="topbar"><div class="wrap brandline">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>Uptime Checker</div>
+    <div id="connection" role="status"><i class="dot"></i><span>Connecting</span></div>
+  </div></header>
+  <main class="wrap">
+    <header class="page-head">
+      <div>
+        <h1>Endpoint overview</h1>
+        <p id="source">Loading monitor settings…</p>
+        <p id="batch-status" role="status"></p>
+      </div>
+      <div class="cadence"><i class="clock-icon" aria-hidden="true"></i><span id="cadence">Check interval —</span></div>
+    </header>
+    <noscript><p class="warning">Enable JavaScript to view live checks and history.</p></noscript>
+    <p class="warning" id="notice" role="status" hidden></p>
+    <p class="warning" id="restored" role="status" hidden>Showing saved history. Current endpoint status will appear after the first batch finishes.</p>
+    <section class="metrics" aria-label="Monitoring summary">
+      <article class="metric health-card">
+        <h2>Endpoints up</h2><div class="metric-value" id="up-value">—</div><p id="up-note">Waiting for checks</p>
+        <div class="health-ring" id="health-ring" aria-hidden="true"><i></i></div>
+      </article>
+      <article class="metric">
+        <h2>Check success rate</h2><div class="metric-value" id="rate">—</div><p id="rate-note">Across retained checks</p>
+      </article>
+      <article class="metric">
+        <h2>Average response</h2><div class="metric-value" id="response">—</div><p>Latest HTTP responses</p>
+      </article>
+    </section>
+    <section class="panel" aria-labelledby="endpoints-heading">
+      <div class="panel-head"><h2 id="endpoints-heading">Monitored endpoints</h2>
+        <select id="filter" aria-label="Filter endpoints by status"><option value="all">All statuses</option><option value="issues">Issues only</option><option value="up">Up only</option></select>
+      </div>
+      <table class="endpoints">
+        <thead><tr><th scope="col">Endpoint</th><th scope="col">Status</th><th scope="col">HTTP</th><th scope="col">Response</th><th scope="col">Last checked</th><th scope="col">Recent checks</th></tr></thead>
+        <tbody id="endpoints"></tbody>
+      </table>
+      <p class="empty" id="empty">Waiting for monitor data…</p>
+      <div class="panel-foot"><div class="legend"><span><i class="dot up"></i>Up</span><span><i class="dot issue"></i>Issue</span><span><i class="dot unused"></i>No sample</span></div><span>Oldest → newest</span></div>
+    </section>
+    <section class="panel" aria-labelledby="changes-heading">
+      <div class="panel-head"><h2 id="changes-heading">Recent status changes</h2></div>
+      <ol class="events" id="changes"></ol>
+      <p class="empty" id="no-changes">Waiting for monitor data…</p>
+    </section>
+  </main>
+  <dialog id="detail" aria-labelledby="detail-heading">
+    <header class="panel-head"><h2 id="detail-heading">Check history</h2><form method="dialog"><button class="close" aria-label="Close check history">×</button></form></header>
+    <div class="detail-intro"><strong id="detail-url"></strong><p id="detail-count"></p></div>
+    <div class="detail-scroll"><table class="detail-table"><thead><tr><th scope="col">Checked at</th><th scope="col">Status</th><th scope="col">HTTP</th><th scope="col">Response</th><th scope="col">Detail</th></tr></thead><tbody id="history"></tbody></table></div>
+  </dialog>
+</body>
+</html>
