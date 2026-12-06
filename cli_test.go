@@ -116,7 +116,16 @@ func utf16Data(order binary.AppendByteOrder, units []uint16) []byte {
 	return data
 }
 
-func TestReadTargetsUTF16(t *testing.T) {
+// utf32Data encodes runes in the given byte order after a byte-order mark
+func utf32Data(order binary.AppendByteOrder, runes []rune) []byte {
+	data := order.AppendUint32(nil, 0xFEFF)
+	for _, r := range runes {
+		data = order.AppendUint32(data, uint32(r))
+	}
+	return data
+}
+
+func TestReadTargetsUnicode(t *testing.T) {
 	list := "  # ignored \u2713 \U0001F680\r\n\r\n https://example.org/a \r\nhttp://localhost:1\nhttps://example.org/caf\u00e9/\U0001F680\r\n"
 	want, err := readTargets(targetFile(t, list))
 	if err != nil || len(want) != 3 {
@@ -124,9 +133,14 @@ func TestReadTargetsUTF16(t *testing.T) {
 	}
 	orders := map[string]binary.AppendByteOrder{"LE": binary.LittleEndian, "BE": binary.BigEndian}
 	for name, order := range orders {
-		got, err := readTargets(targetFile(t, string(utf16Data(order, utf16.Encode([]rune(list))))))
-		if err != nil || !reflect.DeepEqual(got, want) {
-			t.Errorf("UTF-16 %s: got %q, %v; want %q", name, got, err, want)
+		for encoding, data := range map[string][]byte{
+			"UTF-16": utf16Data(order, utf16.Encode([]rune(list))),
+			"UTF-32": utf32Data(order, []rune(list)),
+		} {
+			got, err := readTargets(targetFile(t, string(data)))
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Errorf("%s %s: got %q, %v; want %q", encoding, name, got, err, want)
+			}
 		}
 	}
 
@@ -142,6 +156,12 @@ func TestReadTargetsUTF16(t *testing.T) {
 		{"high half at the end", utf16Data(binary.LittleEndian, append(units("http://a.example/\n\n"), 0xD83D)), ":3: invalid UTF-16"},
 		{"odd byte count", append(utf16Data(binary.LittleEndian, units("http://a.example/\n")), 'h'), ":2: invalid UTF-16"},
 		{"mark only", utf16Data(binary.LittleEndian, nil), ": no URLs found"},
+		{"UTF-32 invalid URL", utf32Data(binary.BigEndian, []rune("# c\nftp://x\n")), ":2: expected an absolute"},
+		{"UTF-32 above the last code point", utf32Data(binary.LittleEndian, append([]rune("http://a.example/\r\n"), 0x110000)), ":2: invalid UTF-32"},
+		{"UTF-32 top bit set", utf32Data(binary.BigEndian, append([]rune("http://a.example/\n\n"), -1)), ":3: invalid UTF-32"},
+		{"UTF-32 surrogate half", utf32Data(binary.BigEndian, append([]rune("# c"), 0xD800)), ":1: invalid UTF-32"},
+		{"UTF-32 short unit", append(utf32Data(binary.LittleEndian, []rune("http://a.example/\n")), 'h', 0), ":2: invalid UTF-32"},
+		{"UTF-32 mark only", utf32Data(binary.BigEndian, nil), ": no URLs found"},
 	} {
 		path := targetFile(t, string(bad.data))
 		if got, err := readTargets(path); err == nil || !strings.HasPrefix(err.Error(), path+bad.want) {
@@ -152,12 +172,80 @@ func TestReadTargetsUTF16(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	defer server.Close()
 	for name, order := range orders {
-		path := targetFile(t, string(utf16Data(order, units("# list\r\n"+server.URL+"\r\n"))))
-		var out, diag bytes.Buffer
-		if code := runCLI(context.Background(), []string{"-file", path}, &out, &diag); code != 0 ||
-			!strings.Contains(out.String(), "Total: 1 | Up: 1 |") || diag.Len() != 0 {
-			t.Errorf("UTF-16 %s run: code=%d stdout=%q stderr=%q", name, code, &out, &diag)
+		list := "# list\r\n" + server.URL + "\r\n"
+		for encoding, data := range map[string][]byte{"UTF-16": utf16Data(order, units(list)), "UTF-32": utf32Data(order, []rune(list))} {
+			path := targetFile(t, string(data))
+			var out, diag bytes.Buffer
+			if code := runCLI(context.Background(), []string{"-file", path}, &out, &diag); code != 0 ||
+				!strings.Contains(out.String(), "Total: 1 | Up: 1 |") || diag.Len() != 0 {
+				t.Errorf("%s %s run: code=%d stdout=%q stderr=%q", encoding, name, code, &out, &diag)
+			}
 		}
+	}
+}
+
+func TestReadTargetsMixedEncodings(t *testing.T) {
+	// windows powershell 5.1 >> appends UTF-16 LE without a byte-order mark
+	units := func(s string) []uint16 { return utf16.Encode([]rune(s)) }
+	appended := utf16Data(binary.LittleEndian, units("http://b.example/\r\n"))[2:]
+	// powershell's Out-File -Append -Encoding UTF8 and cmd's echo >> add 8-bit text; an even byte count reads as whole
+	// UTF-16 units
+	eightBit := []byte("http://bb.example/\r\n")
+	for _, mixed := range []struct {
+		name string
+		data []byte
+		want string // diagnostic after the path
+	}{
+		{"UTF-8", append([]byte("http://a.example/\r\n"), appended...), ":2: found NUL bytes"},
+		{"UTF-8 with a mark", append([]byte("\xef\xbb\xbf# list\r\n"), appended...), ":2: found NUL bytes"},
+		{"no final line break", append([]byte("# list"), appended...), ":1: found NUL bytes"},
+		{"comment after the break", append([]byte("http://a.example/\n"), utf16Data(binary.LittleEndian, utf16.Encode([]rune("# c\n")))[2:]...), ":2: found NUL bytes"},
+		{"UTF-32 LE", append(utf32Data(binary.LittleEndian, []rune("# list\r\n")), appended...), ":2: invalid UTF-32"},
+		{"UTF-32 BE", append(utf32Data(binary.BigEndian, []rune("# list\r\n")), appended...), ":2: invalid UTF-32"},
+		{"UTF-16 without a mark", appended, ":1: found NUL bytes"},
+		{"UTF-32 without a mark", utf32Data(binary.LittleEndian, []rune("http://a.example/\r\n"))[4:], ":1: found NUL bytes"},
+		{"UTF-16 BE", append(utf16Data(binary.BigEndian, units("# list\r\n")), appended...), ":2: found text in another encoding"},
+		{"UTF-16 BE, two lines appended", append(append(utf16Data(binary.BigEndian, units("# list\r\nhttp://a.example/\r\n")), appended...), appended...), ":3: found text in another encoding"},
+		// without a final line break the appended text would join the last URL or comment
+		{"UTF-16 BE, URL without a final line break", append(utf16Data(binary.BigEndian, units("http://a.example/")), appended...), ":1: found text in another encoding"},
+		{"UTF-16 BE, comment without a final line break", append(utf16Data(binary.BigEndian, units("# list")), appended...), ":1: found text in another encoding"},
+		{"UTF-16 LE, big-endian line appended", append(utf16Data(binary.LittleEndian, units("# list\r\n")), utf16Data(binary.BigEndian, units("http://b.example/\r\n"))[2:]...), ":2: found text in another encoding"},
+		// with no line break in the appended text, the slashes of its URL give it away
+		{"UTF-16 BE, URL appended without a line break", append(utf16Data(binary.BigEndian, units("http://a.example/")), appended[:len(appended)-4]...), ":1: found text in another encoding"},
+		{"UTF-16 LE, 8-bit line", append(utf16Data(binary.LittleEndian, units("# list\r\n")), eightBit...), ":2: found text in another encoding"},
+		{"UTF-16 BE, 8-bit line", append(utf16Data(binary.BigEndian, units("# list\r\n")), eightBit...), ":2: found text in another encoding"},
+		{"UTF-16 LE, 8-bit line at an odd offset", append(utf16Data(binary.LittleEndian, units("# list")), append([]byte("x"), eightBit[:len(eightBit)-1]...)...), ":1: found text in another encoding"},
+		{"UTF-16 BE, 8-bit line joining a comment", append(utf16Data(binary.BigEndian, units("# list")), eightBit...), ":1: found text in another encoding"},
+		// a line with no URL has no slashes, but on its own line it holds no ASCII
+		{"UTF-16 LE, 8-bit comment", append(utf16Data(binary.LittleEndian, units("http://a.example/\r\n")), "# note\r\n"...), ":2: found text in another encoding"},
+		{"UTF-16 BE, little-endian comment", append(utf16Data(binary.BigEndian, units("http://a.example/\r\n")), utf16Data(binary.LittleEndian, units("# note"))[2:]...), ":2: found text in another encoding"},
+		{"UTF-8, ANSI URL", []byte("# list\r\nhttp://b.example/caf\xe9\r\n"), ":2: found a URL that is not UTF-8"},
+		{"UTF-8 with a mark, OEM URL", []byte("\xef\xbb\xbfhttp://a.example/\r\nhttp://b.example/caf\x82\r\n"), ":2: found a URL that is not UTF-8"},
+	} {
+		path := targetFile(t, string(mixed.data))
+		if got, err := readTargets(path); err == nil || !strings.HasPrefix(err.Error(), path+mixed.want) {
+			t.Errorf("%s: got %q, %v; want %q", mixed.name, got, err, path+mixed.want)
+		}
+	}
+
+	// code units with a zero byte, such as U+4E00, U+0100 and U+0D00, are still read in both byte orders
+	list := append(append([]rune("# "), 0x4E00, 0x0100, 0x0D00), []rune("\r\nhttp://a.example/\r\n")...)
+	for name, order := range map[string]binary.AppendByteOrder{"LE": binary.LittleEndian, "BE": binary.BigEndian} {
+		got, err := readTargets(targetFile(t, string(utf16Data(order, utf16.Encode(list)))))
+		if err != nil || len(got) != 1 || got[0] != "http://a.example/" {
+			t.Errorf("UTF-16 %s with zero bytes in code units: got %q, %v", name, got, err)
+		}
+	}
+	// a comment may hold any text: ANSI, or in UTF-8 the Kangxi radicals a UTF-16 list rejects
+	for name, data := range map[string]string{"ANSI comment": "# caf\xe9\r\nhttp://a.example/\r\n", "UTF-8 Kangxi radical": "# ⼀\r\nhttp://a.example/\r\n"} {
+		if got, err := readTargets(targetFile(t, data)); err != nil || len(got) != 1 || got[0] != "http://a.example/" {
+			t.Errorf("%s: got %q, %v", name, got, err)
+		}
+	}
+	// a UTF-16 line that fails with ASCII in it keeps the URL message
+	path := targetFile(t, string(utf16Data(binary.LittleEndian, units("http://a.example/\r\n一.example\r\n"))))
+	if got, err := readTargets(path); err == nil || !strings.HasPrefix(err.Error(), path+":2: expected an absolute") {
+		t.Errorf("UTF-16 host without a scheme: got %q, %v", got, err)
 	}
 }
 
