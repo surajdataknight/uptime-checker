@@ -199,10 +199,15 @@ let etag;
 async function refresh() {
   try {
     const headers = etag ? { "If-None-Match": etag } : {};
-    const response = await fetch("/api/status", { cache: "no-store", headers, signal: AbortSignal.timeout(5000) });
+    // while the held endpoint data is still current, the monitor leaves it out
+    const held = snapshot?.endpointsTag;
+    const url = held ? "/api/status?endpointsTag=" + encodeURIComponent(held) : "/api/status";
+    const response = await fetch(url, { cache: "no-store", headers, signal: AbortSignal.timeout(5000) });
     if (response.status !== 304) {
       if (!response.ok) throw new Error("Monitor unavailable");
-      snapshot = await response.json();
+      const next = await response.json();
+      next.endpoints ??= snapshot.endpoints;
+      snapshot = next;
       renderSummary();
       renderBatchStatus();
       renderEndpoints();

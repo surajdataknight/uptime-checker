@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"time"
 )
@@ -32,11 +33,55 @@ type dashboardState struct {
 
 const dashboardAddr = "127.0.0.1:9090"
 
-// encodedState is a snapshot's response body, reused until the monitor publishes a new snapshot
+// statusBody is a snapshot without its endpoint data, which is encoded and tagged separately
+type statusBody struct {
+	*dashboardState
+	Endpoints    []endpointHistory `json:"endpoints,omitempty"` // always empty: hides dashboardState.Endpoints
+	EndpointsTag string            `json:"endpointsTag"`
+}
+
+// encodedState holds a snapshot's encoded parts, reused until the monitor publishes a new snapshot
 type encodedState struct {
-	state *dashboardState
-	body  []byte
-	etag  string
+	state        *dashboardState
+	light        []byte // the status body without the endpoint data
+	endpoints    []byte
+	endpointsTag string
+	etag         string
+}
+
+var endpointsKey = []byte(`,"endpoints":`)
+
+func encodeState(state *dashboardState, previous *encodedState) (*encodedState, error) {
+	encoded := &encodedState{state: state}
+	// a batch start publishes a snapshot that keeps the previous endpoint data
+	if previous != nil && sameEndpoints(previous.state.Endpoints, state.Endpoints) {
+		encoded.endpoints, encoded.endpointsTag = previous.endpoints, previous.endpointsTag
+	} else {
+		data, err := json.Marshal(state.Endpoints)
+		if err != nil {
+			return nil, err
+		}
+		encoded.endpoints, encoded.endpointsTag = data, digest(data)
+	}
+	light, err := json.Marshal(statusBody{dashboardState: state, EndpointsTag: encoded.endpointsTag})
+	if err != nil {
+		return nil, err
+	}
+	encoded.light = append(light, '\n')
+	// the light body names the endpoint data by its tag, so its digest identifies the whole snapshot
+	encoded.etag = `"` + digest(encoded.light) + `"`
+	return encoded, nil
+}
+
+func digest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:16])
+}
+
+// sameEndpoints reports whether two snapshots share one endpoints slice. snapshots
+// never change it in place: a completed batch publishes a new one
+func sameEndpoints(a, b []endpointHistory) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
 }
 
 func dashboardHandler(latest *atomic.Pointer[dashboardState]) http.Handler {
@@ -47,13 +92,12 @@ func dashboardHandler(latest *atomic.Pointer[dashboardState]) http.Handler {
 		state := latest.Load()
 		encoded := cached.Load()
 		if encoded == nil || encoded.state != state {
-			body, err := json.Marshal(state)
+			next, err := encodeState(state, encoded)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			sum := sha256.Sum256(body)
-			encoded = &encodedState{state: state, body: append(body, '\n'), etag: `"` + hex.EncodeToString(sum[:16]) + `"`}
+			encoded = next
 			cached.Store(encoded)
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -64,7 +108,18 @@ func dashboardHandler(latest *atomic.Pointer[dashboardState]) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Write(encoded.body)
+		// a page that still holds this endpoint data names it and gets the rest of the snapshot
+		if r.URL.Query().Get("endpointsTag") == encoded.endpointsTag {
+			w.Write(encoded.light)
+			return
+		}
+		// the full body is the light body with the endpoint data added before its closing brace
+		light := encoded.light[:len(encoded.light)-2]
+		w.Header().Set("Content-Length", strconv.Itoa(len(encoded.light)+len(endpointsKey)+len(encoded.endpoints)))
+		w.Write(light)
+		w.Write(endpointsKey)
+		w.Write(encoded.endpoints)
+		w.Write([]byte("}\n"))
 	})
 	mux.Handle("GET /", http.FileServerFS(assets))
 	return mux

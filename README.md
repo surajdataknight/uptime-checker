@@ -31,7 +31,9 @@ http://127.0.0.1:8080/ready
 http://127.0.0.1:8080/health
 ```
 
-Explicit ports must be between 1 and 65535. Leave credentials and fragments out of the URLs. Blank lines, surrounding whitespace, and full-line comments starting with `#` are ignored, as is a UTF-8 byte-order mark at the start of the file, such as the one PowerShell 5.1 writes with `Set-Content -Encoding UTF8`. Duplicate URLs receive separate checks. Requests start only after the list passes validation. Invalid entries produce a diagnostic with the filename and line number.
+Explicit ports must be between 1 and 65535. Leave credentials and fragments out of the URLs. Blank lines, surrounding whitespace, and full-line comments starting with `#` are ignored. Duplicate URLs receive separate checks. Requests start only after the list passes validation. Invalid entries produce a diagnostic with the filename and line number.
+
+Save the list as UTF-8, with or without a byte-order mark, or as UTF-16 with a byte-order mark. Windows PowerShell 5.1 writes UTF-16 with `>` and `Out-File`, and UTF-8 with a byte-order mark with `Set-Content -Encoding UTF8`. Its `>>` appends UTF-16 even to a UTF-8 list, and the checker rejects the mixed file. To add a line to a UTF-8 list, use `Out-File -Append -Encoding UTF8` instead.
 
 | Flag | Default | Behavior |
 | --- | --- | --- |
@@ -139,13 +141,15 @@ Each measurement times one call to `checkBatch` with 20 entries pointing to the 
 
 Measured with Go 1.27.3 on Windows/amd64, Intel Core i5-12400F. One worker waits through twenty header delays. Five workers can overlap those waits in four groups.
 
-`BenchmarkDashboardStatus` times one `GET /api/status` for a snapshot in which every entry holds 60 checks. **Unchanged** sends the `ETag` from the previous response and receives 304 Not Modified with no body. **New snapshot** encodes, tags, and sends the full body, which happens once for each snapshot the monitor publishes. Times are the mean of three runs.
+`BenchmarkDashboardStatus` times one `GET /api/status` for a snapshot in which every entry holds 60 checks. **Unchanged** sends the `ETag` from the previous response and receives 304 Not Modified with no body. **Batch start** follows a snapshot that changes only the batch start time. The request names the endpoint data the page already holds, so the 195-byte response leaves that data out. **New results** encodes, tags, and sends the full body, which happens once for each completed batch. Times are the mean of three runs.
 
-| Entries | Unchanged | New snapshot | Body size |
-| ---: | ---: | ---: | ---: |
-| 10 | 2.3 µs | 0.24 ms | 61,675 bytes |
-| 100 | 3.0 µs | 2.9 ms | 615,837 bytes |
-| 1,000 | 2.6 µs | 23.5 ms | 6,211,858 bytes |
+| Entries | Unchanged | Batch start | New results | Full body size |
+| ---: | ---: | ---: | ---: | ---: |
+| 10 | 3.8 µs | 5.5 µs | 0.25 ms | 61,725 bytes |
+| 100 | 6.5 µs | 8.6 µs | 2.9 ms | 615,887 bytes |
+| 1,000 | 4.1 µs | 5.6 µs | 23.4 ms | 6,211,908 bytes |
+
+In a headless Chrome run with 200 entries holding 60 checks each, every batch start transferred 377 bytes and every completed batch about 1.08 MB.
 
 `BenchmarkFailureVisibility` runs one dashboard batch of 20 entries with 5 workers and the default 5s timeout. The first entry returns 503 immediately. Then come the entries that time out, fast 204 responses, and a final 503. Each value is the time from receiving the first 503 to publishing the batch.
 
@@ -161,4 +165,4 @@ With more timeouts than workers, the remaining timeouts wait for a free worker a
 
 - The worker pool in `batch.go` limits concurrency, drains the results channel until all workers exit, and restores input order using each result's index.
 - `signal.NotifyContext` in `main.go` passes interruption through to the producer, workers, and HTTP requests. The cancellation test in `cli_test.go` checks the partial report and exit code after interrupting an active request.
-- The monitor in `dashboard.go` publishes immutable snapshots through an atomic pointer. The browser reads them from `GET /api/status`. The handler encodes each snapshot once and tags it with an `ETag`. The browser sends the tag back, so polls between batches receive 304 Not Modified without a body. `history.go` writes history to a temporary file and renames it into place after a successful write and sync.
+- The monitor in `dashboard.go` publishes immutable snapshots through an atomic pointer. The browser reads them from `GET /api/status`. The handler encodes each snapshot once and tags it with an `ETag`. The browser sends the tag back, so polls between batches receive 304 Not Modified without a body. Each response also names its endpoint data in `endpointsTag`. The browser sends that name back as a query parameter. When the endpoint data still matches, as it does when a batch starts, the response leaves it out and the browser keeps its copy. `history.go` writes history to a temporary file and renames it into place after a successful write and sync.

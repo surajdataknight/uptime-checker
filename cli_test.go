@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 )
 
 func targetFile(t *testing.T, contents string) string {
@@ -102,6 +104,60 @@ func TestCLIByteOrderMark(t *testing.T) {
 	var out, diag bytes.Buffer
 	if code := runCLI(context.Background(), []string{"-file", path}, &out, &diag); code != 2 || !strings.Contains(diag.String(), path+":2:") {
 		t.Fatalf("mark on line 2: code=%d stderr=%q", code, &diag)
+	}
+}
+
+// utf16Data encodes units in the given byte order after a byte-order mark
+func utf16Data(order binary.AppendByteOrder, units []uint16) []byte {
+	data := order.AppendUint16(nil, 0xFEFF)
+	for _, unit := range units {
+		data = order.AppendUint16(data, unit)
+	}
+	return data
+}
+
+func TestReadTargetsUTF16(t *testing.T) {
+	list := "  # ignored \u2713 \U0001F680\r\n\r\n https://example.org/a \r\nhttp://localhost:1\nhttps://example.org/caf\u00e9/\U0001F680\r\n"
+	want, err := readTargets(targetFile(t, list))
+	if err != nil || len(want) != 3 {
+		t.Fatalf("UTF-8 list: %q, %v", want, err)
+	}
+	orders := map[string]binary.AppendByteOrder{"LE": binary.LittleEndian, "BE": binary.BigEndian}
+	for name, order := range orders {
+		got, err := readTargets(targetFile(t, string(utf16Data(order, utf16.Encode([]rune(list))))))
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("UTF-16 %s: got %q, %v; want %q", name, got, err, want)
+		}
+	}
+
+	units := func(s string) []uint16 { return utf16.Encode([]rune(s)) }
+	for _, bad := range []struct {
+		name string
+		data []byte
+		want string // diagnostic after the path
+	}{
+		{"invalid URL", utf16Data(binary.LittleEndian, units("http://a.example/\r\n# c\r\nftp://x\r\n")), ":3: expected an absolute"},
+		{"lone high half", utf16Data(binary.LittleEndian, append(units("http://a.example/\r\nhttp://b.example/"), 0xD83D, 'x')), ":2: invalid UTF-16"},
+		{"lone low half", utf16Data(binary.BigEndian, append(units("# c"), 0xDE80)), ":1: invalid UTF-16"},
+		{"high half at the end", utf16Data(binary.LittleEndian, append(units("http://a.example/\n\n"), 0xD83D)), ":3: invalid UTF-16"},
+		{"odd byte count", append(utf16Data(binary.LittleEndian, units("http://a.example/\n")), 'h'), ":2: invalid UTF-16"},
+		{"mark only", utf16Data(binary.LittleEndian, nil), ": no URLs found"},
+	} {
+		path := targetFile(t, string(bad.data))
+		if got, err := readTargets(path); err == nil || !strings.HasPrefix(err.Error(), path+bad.want) {
+			t.Errorf("%s: got %q, %v; want %q", bad.name, got, err, path+bad.want)
+		}
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+	for name, order := range orders {
+		path := targetFile(t, string(utf16Data(order, units("# list\r\n"+server.URL+"\r\n"))))
+		var out, diag bytes.Buffer
+		if code := runCLI(context.Background(), []string{"-file", path}, &out, &diag); code != 0 ||
+			!strings.Contains(out.String(), "Total: 1 | Up: 1 |") || diag.Len() != 0 {
+			t.Errorf("UTF-16 %s run: code=%d stdout=%q stderr=%q", name, code, &out, &diag)
+		}
 	}
 }
 

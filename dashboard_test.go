@@ -8,10 +8,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -480,29 +482,150 @@ func TestDashboardStatusNotModified(t *testing.T) {
 	}
 }
 
+func TestDashboardStatusLeavesOutHeldEndpoints(t *testing.T) {
+	var latest atomic.Pointer[dashboardState]
+	completed := &dashboardState{Source: "urls.txt", Interval: "1m0s", Limit: historyLimit, Endpoints: fullHistory(3),
+		LastBatchCompletedAt: time.Date(2026, 12, 6, 1, 0, 0, 0, time.UTC)}
+	latest.Store(completed)
+	handler := dashboardHandler(&latest)
+	type reply struct {
+		code   int
+		etag   string
+		body   string
+		fields map[string]json.RawMessage
+		view   dashboardState
+	}
+	poll := func(endpointsTag, etag string) reply {
+		t.Helper()
+		target := "/api/status"
+		if endpointsTag != "" {
+			target += "?endpointsTag=" + url.QueryEscape(endpointsTag)
+		}
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		if etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		got := reply{code: rec.Code, etag: rec.Header().Get("ETag"), body: rec.Body.String()}
+		if rec.Code == http.StatusOK {
+			if length := rec.Header().Get("Content-Length"); length != "" && length != strconv.Itoa(rec.Body.Len()) {
+				t.Fatalf("Content-Length %s for %d bytes", length, rec.Body.Len())
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &got.fields); err != nil {
+				t.Fatalf("invalid JSON: %v\n%s", err, rec.Body)
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &got.view); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return got
+	}
+	head := func(s string) string { return s[:min(len(s), 200)] }
+	endpointsTag := func(r reply) string {
+		t.Helper()
+		var tag string
+		if err := json.Unmarshal(r.fields["endpointsTag"], &tag); err != nil || tag == "" {
+			t.Fatalf("no endpointsTag: %v %q", err, head(r.body))
+		}
+		return tag
+	}
+
+	first := poll("", "")
+	held := endpointsTag(first)
+	if first.code != http.StatusOK || first.fields["endpoints"] == nil || !reflect.DeepEqual(first.view.Endpoints, completed.Endpoints) {
+		t.Fatalf("first poll: %d %q", first.code, head(first.body))
+	}
+
+	// a batch starts: same endpoint data, so the page gets the snapshot without it
+	running := *completed
+	running.BatchStartedAt = time.Date(2026, 12, 6, 1, 1, 0, 0, time.UTC)
+	latest.Store(&running)
+	start := poll(held, first.etag)
+	if start.code != http.StatusOK || start.etag == first.etag || start.fields["endpoints"] != nil ||
+		endpointsTag(start) != held || !start.view.BatchStartedAt.Equal(running.BatchStartedAt) || len(start.body) > 400 {
+		t.Fatalf("batch start: %d %q %q", start.code, start.etag, start.body)
+	}
+	if again := poll(held, start.etag); again.code != http.StatusNotModified || again.body != "" {
+		t.Fatalf("unchanged after batch start: %d %q", again.code, again.body)
+	}
+	// the light reply plus the held endpoint data is the full snapshot
+	merged := start.view
+	merged.Endpoints = first.view.Endpoints
+	full := poll("", "")
+	if full.code != http.StatusOK || full.etag != start.etag || !reflect.DeepEqual(full.view, merged) || endpointsTag(full) != held {
+		t.Fatalf("full body: %d %q\nmerged %+v\nfull   %+v", full.code, full.etag, merged, full.view)
+	}
+	if stale := poll("0123", start.etag+"x"); stale.code != http.StatusOK || stale.body != full.body {
+		t.Fatalf("unknown endpointsTag: %d", stale.code)
+	}
+
+	// a batch completes: new endpoint data, so even a page naming the old data gets it
+	done := *completed
+	done.Endpoints = recordBatch(completed.Endpoints, []result{
+		{target: completed.Endpoints[0].URL, outcome: up, status: 200, checkedAt: done.LastBatchCompletedAt},
+		{target: completed.Endpoints[1].URL, outcome: down, status: 503, checkedAt: done.LastBatchCompletedAt},
+		{target: completed.Endpoints[2].URL, outcome: up, status: 204, checkedAt: done.LastBatchCompletedAt},
+	})
+	done.LastBatchCompletedAt = done.LastBatchCompletedAt.Add(time.Minute)
+	latest.Store(&done)
+	next := poll(held, start.etag)
+	if next.code != http.StatusOK || next.fields["endpoints"] == nil || endpointsTag(next) == held ||
+		!reflect.DeepEqual(next.view.Endpoints, done.Endpoints) {
+		t.Fatalf("batch completed: %d %q", next.code, head(next.body))
+	}
+
+	// equal endpoint data in a new slice gets the same tags
+	copied := done
+	copied.Endpoints = slices.Clone(done.Endpoints)
+	latest.Store(&copied)
+	if same := poll(endpointsTag(next), next.etag); same.code != http.StatusNotModified {
+		t.Fatalf("equal snapshot: %d %q", same.code, head(same.body))
+	}
+}
+
+// BenchmarkDashboardStatus times one page poll: with nothing new, when a batch
+// starts, and when a batch completes with new results
 func BenchmarkDashboardStatus(b *testing.B) {
 	for _, entries := range []int{10, 100, 1000} {
 		state := &dashboardState{Source: "urls.txt", Interval: "1m0s", Limit: historyLimit, Endpoints: fullHistory(entries),
 			LastBatchCompletedAt: time.Now().UTC()}
-		for _, changed := range []bool{false, true} {
-			name := map[bool]string{false: "/unchanged", true: "/new-snapshot"}[changed]
-			b.Run("entries="+strconv.Itoa(entries)+name, func(b *testing.B) {
+		for _, poll := range []string{"unchanged", "batch-start", "new-results"} {
+			b.Run("entries="+strconv.Itoa(entries)+"/"+poll, func(b *testing.B) {
 				var latest atomic.Pointer[dashboardState]
 				latest.Store(state)
 				handler := dashboardHandler(&latest)
 				warm := httptest.NewRecorder()
 				handler.ServeHTTP(warm, httptest.NewRequest(http.MethodGet, "/api/status", nil))
 				tag := warm.Header().Get("ETag")
+				var held struct {
+					EndpointsTag string `json:"endpointsTag"`
+				}
+				if err := json.Unmarshal(warm.Body.Bytes(), &held); err != nil {
+					b.Fatal(err)
+				}
+				target := "/api/status"
+				if held.EndpointsTag != "" {
+					target += "?endpointsTag=" + url.QueryEscape(held.EndpointsTag)
+				}
 				var size int
 				b.ReportAllocs()
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
-					if changed {
-						next := *state
+					next := *state
+					switch poll {
+					case "batch-start":
+						next.BatchStartedAt = time.Unix(int64(i), 0).UTC()
+						latest.Store(&next)
+					case "new-results":
+						// a completed batch publishes a new endpoints slice. the page's copy is then
+						// out of date, so the request sends no tags
+						next.Endpoints = slices.Clone(state.Endpoints)
 						latest.Store(&next)
 					}
 					req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
-					if !changed {
+					if poll != "new-results" {
+						req = httptest.NewRequest(http.MethodGet, target, nil)
 						req.Header.Set("If-None-Match", tag)
 					}
 					rec := httptest.NewRecorder()
