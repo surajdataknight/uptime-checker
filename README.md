@@ -122,7 +122,7 @@ go test -run '^$' -bench '^BenchmarkDashboardStatus$' -count=3
 go test -run '^$' -bench '^BenchmarkFailureVisibility$' -benchtime=1x -count=3
 ```
 
-The tests and benchmark use loopback servers and run offline. On Windows the race detector needs cgo and a C compiler. MSYS2's UCRT64 GCC works: put its bin directory on the path and enable cgo first.
+The tests and benchmarks run offline; the ones that send requests use loopback servers. On Windows the race detector needs cgo and a C compiler. MSYS2's UCRT64 GCC works: put its bin directory on the path and enable cgo first.
 
 ```powershell
 $env:Path = "C:\msys64\ucrt64\bin;$env:Path"
